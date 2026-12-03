@@ -17,9 +17,17 @@ run() {
 
 run "parser_check" "$DIR/parser_check.rb"
 
-TMP=$(mktemp "${TMPDIR:-/tmp}/pono_tsd_pipeline.XXXXXX")
-cat "$DIR/fixture_fan.rb" "$DIR/pipeline_check.rb" > "$TMP"
-run "pipeline_check (fixture_fan)" "$TMP"
-rm -f "$TMP"
+# Each pipeline check reads SIM_META / SIM_BYTES from the fixture pasted in
+# front of it.
+with_fixture() {
+  TMP=$(mktemp "${TMPDIR:-/tmp}/pono_tsd_pipeline.XXXXXX")
+  cat "$DIR/$1" "$DIR/$2" > "$TMP"
+  run "$2 ($1)" "$TMP"
+  rm -f "$TMP"
+}
+
+with_fixture fixture_fan.rb pipeline_check.rb
+with_fixture fixture_pendulum.rb pendulum_check.rb
+with_fixture fixture_fall.rb fall_check.rb
 
 echo "--- all suites passed"

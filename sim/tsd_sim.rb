@@ -8,6 +8,13 @@
 # failure modes mixed in (out-of-range frames reading 50000, and stray bytes
 # corrupting the stream). Frames and commands follow the TSD user manual.
 #
+# --model picks what the sensor is looking at:
+#   fan       (default) blades crossing the beam -- --rpm --blades --dip-mm --duty
+#   pendulum  a bob swinging along the beam      -- --length-mm --amp-mm --tau
+#   fall      an object dropped away from it     -- --start-mm --floor-mm --release --repeat
+# pendulum and fall both take --g (m/s^2, default 9.80665): the number the
+# measurement is supposed to give back.
+#
 #   fixture  -- write a committed test fixture (Ruby source: SIM_META + SIM_BYTES)
 #     ruby sim/tsd_sim.rb fixture --rpm 1150 --blades 3 --rate 200 \
 #          --samples 300 --oor 0.01 --garbage 0.005 --seed 42 \
@@ -69,6 +76,54 @@ module TSDSim
     def at(t)
       phase = (t * @blades * @rpm / 60.0) % 1.0
       d = phase < @duty ? @base - @dip : @base
+      d + @rng.gauss * @noise
+    end
+  end
+
+  # A bob on a string, swinging along the beam: the sensor sits in the plane
+  # of the swing and looks at the bob, so the distance is the bob's
+  # horizontal position. Small-angle, T = 2*pi*sqrt(L/g); tau > 0 lets the
+  # amplitude decay as exp(-t/tau).
+  class PendulumSignal
+    attr_reader :period
+
+    def initialize(length_mm:, amp_mm:, base_mm:, tau:, g:, noise_mm:, rng:)
+      @period = 2.0 * Math::PI * Math.sqrt(length_mm / 1000.0 / g)
+      @amp = amp_mm
+      @base = base_mm
+      @tau = tau
+      @noise = noise_mm
+      @rng = rng
+    end
+
+    def at(t)
+      a = @tau > 0.0 ? @amp * Math.exp(-t / @tau) : @amp
+      @base + a * Math.cos(2.0 * Math::PI * t / @period) + @rng.gauss * @noise
+    end
+  end
+
+  # An object held start_mm below a downward-looking sensor, let go at
+  # release seconds, in free fall until it meets the floor. repeat > 0 does
+  # it again every that many seconds, for the pty mode.
+  class FallSignal
+    def initialize(start_mm:, floor_mm:, release:, repeat:, g:, noise_mm:, rng:)
+      @start = start_mm
+      @floor = floor_mm
+      @release = release
+      @repeat = repeat
+      @g = g
+      @noise = noise_mm
+      @rng = rng
+    end
+
+    def at(t)
+      t %= @repeat if @repeat > 0.0
+      d = @start
+      if t > @release
+        dt = t - @release
+        d += 500.0 * @g * dt * dt
+        d = @floor if d > @floor
+      end
       d + @rng.gauss * @noise
     end
   end
@@ -162,8 +217,12 @@ module TSDSim
     DEFAULTS = {
       rpm: 1150.0, blades: 3, rate: 200.0,
       base: 300.0, dip: 60.0, duty: 0.35, noise: 3.0,
-      oor: 0.0, garbage: 0.0, seed: 42, samples: 300, out: nil
+      oor: 0.0, garbage: 0.0, seed: 42, samples: 300, out: nil,
+      model: "fan", g: 9.80665,
+      length: 1000.0, amp: 80.0, tau: 0.0,
+      start: 100.0, floor: 1300.0, release: 0.3, repeat: 0.0
     }.freeze
+    MODELS = %w[fan pendulum fall].freeze
 
     def self.run(argv)
       mode = argv.shift
@@ -181,6 +240,15 @@ module TSDSim
         p.on("--seed N", Integer) { |v| o[:seed] = v }
         p.on("--samples N", Integer) { |v| o[:samples] = v }
         p.on("--out PATH") { |v| o[:out] = v }
+        p.on("--model NAME", MODELS) { |v| o[:model] = v }
+        p.on("--g F", Float) { |v| o[:g] = v }
+        p.on("--length-mm F", Float) { |v| o[:length] = v }
+        p.on("--amp-mm F", Float) { |v| o[:amp] = v }
+        p.on("--tau F", Float) { |v| o[:tau] = v }
+        p.on("--start-mm F", Float) { |v| o[:start] = v }
+        p.on("--floor-mm F", Float) { |v| o[:floor] = v }
+        p.on("--release F", Float) { |v| o[:release] = v }
+        p.on("--repeat F", Float) { |v| o[:repeat] = v }
       end.parse!(argv)
 
       case mode
@@ -196,10 +264,25 @@ module TSDSim
     def initialize(o)
       @o = o
       rng = Rng.new(o[:seed])
-      signal = FanSignal.new(
-        rpm: o[:rpm], blades: o[:blades], base_mm: o[:base],
-        dip_mm: o[:dip], duty: o[:duty], noise_mm: o[:noise], rng: rng
-      )
+      signal =
+        case o[:model]
+        when "pendulum"
+          PendulumSignal.new(
+            length_mm: o[:length], amp_mm: o[:amp], base_mm: o[:base],
+            tau: o[:tau], g: o[:g], noise_mm: o[:noise], rng: rng
+          )
+        when "fall"
+          FallSignal.new(
+            start_mm: o[:start], floor_mm: o[:floor], release: o[:release],
+            repeat: o[:repeat], g: o[:g], noise_mm: o[:noise], rng: rng
+          )
+        else
+          FanSignal.new(
+            rpm: o[:rpm], blades: o[:blades], base_mm: o[:base],
+            dip_mm: o[:dip], duty: o[:duty], noise_mm: o[:noise], rng: rng
+          )
+        end
+      @signal = signal
       @emitter = Emitter.new(
         signal: signal, rate: o[:rate],
         oor_prob: o[:oor], garbage_prob: o[:garbage], rng: rng
@@ -215,12 +298,9 @@ module TSDSim
     def fixture
       abort "fixture mode needs --out" unless @o[:out]
       bytes = generate
-      meta = {
-        rpm: @o[:rpm], blades: @o[:blades], rate: @o[:rate],
-        samples: @o[:samples], base_mm: @o[:base], dip_mm: @o[:dip],
-        duty: @o[:duty], noise_mm: @o[:noise], seed: @o[:seed],
+      meta = model_meta.merge(
         oor_frames: @emitter.oor_frames, garbage_bytes: @emitter.garbage_bytes
-      }
+      )
       lines = bytes.unpack("C*").each_slice(16).map do |chunk|
         '  "' + chunk.map { |b| format('\x%02X', b) }.join + '"'
       end
@@ -290,9 +370,47 @@ module TSDSim
 
     private
 
+    # What the fixture records about the scene, so a test can compare the
+    # measurement with the truth. The fan's keys are as they always were:
+    # its committed fixture must regenerate byte for byte.
+    def model_meta
+      o = @o
+      case o[:model]
+      when "pendulum"
+        {
+          model: "pendulum", length_mm: o[:length], amp_mm: o[:amp],
+          tau: o[:tau], g: o[:g], period: @signal.period, rate: o[:rate],
+          samples: o[:samples], base_mm: o[:base], noise_mm: o[:noise], seed: o[:seed]
+        }
+      when "fall"
+        {
+          model: "fall", start_mm: o[:start], floor_mm: o[:floor],
+          release: o[:release], g: o[:g], rate: o[:rate],
+          samples: o[:samples], noise_mm: o[:noise], seed: o[:seed]
+        }
+      else
+        {
+          rpm: o[:rpm], blades: o[:blades], rate: o[:rate],
+          samples: o[:samples], base_mm: o[:base], dip_mm: o[:dip],
+          duty: o[:duty], noise_mm: o[:noise], seed: o[:seed]
+        }
+      end
+    end
+
     def regen_command
       o = @o
-      "ruby sim/tsd_sim.rb fixture --rpm #{o[:rpm]} --blades #{o[:blades]} " \
+      scene =
+        case o[:model]
+        when "pendulum"
+          "--model pendulum --length-mm #{o[:length]} --amp-mm #{o[:amp]} " \
+            "--tau #{o[:tau]} --g #{o[:g]} --base-mm #{o[:base]} --noise-mm #{o[:noise]}"
+        when "fall"
+          "--model fall --start-mm #{o[:start]} --floor-mm #{o[:floor]} " \
+            "--release #{o[:release]} --g #{o[:g]} --noise-mm #{o[:noise]}"
+        else
+          "--rpm #{o[:rpm]} --blades #{o[:blades]}"
+        end
+      "ruby sim/tsd_sim.rb fixture #{scene} " \
         "--rate #{o[:rate]} --samples #{o[:samples]} --oor #{o[:oor]} " \
         "--garbage #{o[:garbage]} --seed #{o[:seed]} --out #{o[:out]}"
     end

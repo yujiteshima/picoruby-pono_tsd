@@ -102,13 +102,49 @@ little-endian in the payload.
 Pins 1 and 5 stay unconnected. The pigtail ends in tinned strand — solder
 header pins on rather than trusting bare strand in a breadboard.
 
+## Two more things to measure
+
+Both give back the same number, g, by different routes — and neither needs
+anything but the sensor and something to drop or swing.
+
+| | setup | what is measured | example |
+|---|---|---|---|
+| pendulum | sensor in the plane of the swing, looking at the bob | the swing frequency; g = 4π²·L·f² | `example/pendulum_g.rb` |
+| free fall | sensor looking down at an object, then let go | the curvature of distance against time; g = 2·c₂·rate² | `example/fall_g.rb` |
+
+The pendulum is the fan's opposite: 0.5 Hz where the fan was 57 Hz. The
+sensor is set to 50 Hz (`set_frequency(50)`) so that ten seconds fit in 512
+samples, and the frequency is read with picoruby-dsp's `goertzel_peak`
+rather than an FFT, whose bins are a fifth of the answer wide. The fall has
+no frequency at all: `Buffer#polyfit(2)` through the samples between
+letting go and landing.
+
+On simulated data with 3 mm of sensor noise (`hosttest/`):
+
+| | g, committed fixture | spread over other seeds |
+|---|---|---|
+| pendulum, `goertzel_peak` | 9.803 (−0.03 %) | −0.18 … +0.20 % |
+| pendulum, FFT + interpolation | 9.709 (−1.00 %) | −0.8 … −1.2 % |
+| free fall, 1.2 m, `polyfit` | 9.939 (+1.35 %) | −1.2 … +1.4 % |
+
+Neither example has been run on a board or against a real pendulum yet.
+What the simulator cannot say: how much the real sensor's noise and beam
+width cost, and how well a small bob or a tumbling object holds the beam.
+
 ## The simulator
 
 `sim/tsd_sim.rb` (host CRuby, stdlib only) is the sensor's half of the
-wire: a fan model — baseline distance, a dip per blade crossing, gaussian
-noise — plus the sensor's two failure modes, out-of-range frames and stray
-bytes. Deterministic via its own LCG, so committed fixtures reproduce
-anywhere.
+wire: something to look at, gaussian noise, and the sensor's two failure
+modes — out-of-range frames and stray bytes. Deterministic via its own
+LCG, so committed fixtures reproduce anywhere.
+
+`--model` picks the scene:
+
+| model | scene | options |
+|---|---|---|
+| `fan` (default) | a dip each time a blade crosses the beam | `--rpm --blades --dip-mm --duty` |
+| `pendulum` | a bob swinging along the beam, optionally decaying | `--length-mm --amp-mm --tau --g` |
+| `fall` | an object let go under the sensor, until the floor | `--start-mm --floor-mm --release --repeat --g` |
 
 ```sh
 # regenerate the committed test fixture
@@ -121,6 +157,10 @@ ruby sim/tsd_sim.rb stream --samples 1000 > fan.bin
 
 # real-time pseudo-terminal that answers start/stop/frequency commands
 ruby sim/tsd_sim.rb pty --rpm 1150 --blades 3
+
+# a pendulum, or a drop every three seconds, on the same pty
+ruby sim/tsd_sim.rb pty --model pendulum --length-mm 1000 --rate 50
+ruby sim/tsd_sim.rb pty --model fall --repeat 3
 ```
 
 ## Tests
@@ -139,6 +179,10 @@ this gem and picoruby-dsp:
 ```sh
 PICORUBY=../picoruby/bin/picoruby hosttest/run.sh
 ```
+
+`run.sh` runs four suites: the parser check, and three pipeline checks —
+fan, pendulum, free fall — each a committed fixture pushed through UART →
+driver → `DSP`.
 
 The parser check also runs the driver over a real `UART` object — the POSIX
 port backs it with the same ring buffer the ISR feeds on a board, filled
