@@ -33,7 +33,9 @@ serial = tsd.serial_number(timeout_ms: 500)
 puts "device    : #{path}"
 puts "version   : #{version.inspect}"
 puts "serial    : #{serial.inspect}"
-problems << "no answer to the version command" if version.nil?
+if version.nil?
+  problems << "no answer to the version command (is the adapter's TX wired to the sensor's RX?)"
+end
 
 tsd.drain
 if tsd.read_distance(timeout_ms: 300, raw: true).nil?
@@ -46,12 +48,19 @@ n = (seconds * tsd.frequency).to_i
 n = 16 if n < 16
 buf = Array.new(n, 0.0)
 times = Array.new(n, 0.0)
+out_of_range = tsd.parser.out_of_range_count
 t0 = TSD.now
 held = tsd.fill(buf, timeout_ms: (seconds * 1000).to_i + 2000, times: times)
 wall = TSD.now - t0
 
 if held.nil?
-  problems << "fewer than #{n} samples in #{seconds + 2} s"
+  out_of_range = tsd.parser.out_of_range_count - out_of_range
+  if out_of_range > 0
+    problems << "fewer than #{n} samples in #{seconds + 2} s, with #{out_of_range} frames out of range " \
+                "(is there something within range in front of the sensor?)"
+  else
+    problems << "fewer than #{n} samples in #{seconds + 2} s"
+  end
 else
   rate = (n - 1) / (times[n - 1] - times[0])
   gaps = []
