@@ -333,7 +333,10 @@ module TSDSim
       ranging = true
       rate = @o[:rate]
       # Pace against absolute time, not sleep(interval): the loop's own cost
-      # would otherwise shave the rate (measured ~168 Hz out of 200).
+      # would otherwise shave the rate (measured ~168 Hz out of 200). A sleep
+      # that wakes late is made up by sending the frames now due at once:
+      # skipping them instead cost 40 % of the rate where sleep wakes 20-30 ms
+      # late (GitHub's macOS runners: 110-120 Hz out of 200).
       next_at = Time.now.to_f
       loop do
         begin
@@ -360,8 +363,8 @@ module TSDSim
         delay = next_at - Time.now.to_f
         if delay > 0
           sleep delay
-        else
-          next_at = Time.now.to_f # fell behind; step, don't spiral
+        elsif delay < -0.1
+          next_at = Time.now.to_f # fell far behind; step, don't spiral
         end
       end
     rescue Errno::EIO
