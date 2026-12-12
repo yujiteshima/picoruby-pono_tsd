@@ -1,0 +1,150 @@
+# CI: the driver on plain mruby, with TSD::Serial (src/) on Linux and macOS,
+# and on PicoRuby, with its UART. No device: pseudo-terminals stand in for
+# the serial port, and sim/tsd_sim.rb for the sensor.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The PicoRuby the PicoRuby job builds. Pinned, because its main moves
+  # every day and this job is here to catch changes in this repository; move
+  # it on purpose, after a local run of the same steps.
+  PICORUBY_COMMIT: 5c33295374476d95b3166ee41c50c2fb3949fddb
+  # picoruby-dsp, which hosttest/run.sh's pipeline checks run on.
+  PICORUBY_DSP_BRANCH: main
+
+jobs:
+  # src/core/ is plain C for any binding (mruby's in src/, Spinel's through
+  # ffi_func): no mruby header, strict C99, no warning on either compiler.
+  core:
+    name: src/core alone (${{ matrix.os }}, ${{ matrix.cc }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, cc: gcc }
+          - { os: ubuntu-24.04, cc: clang }
+          - { os: macos-15, cc: clang }
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile src/core/*.c as strict C99, warnings as errors
+        run: |
+          if grep -nE '#include *[<"]mruby|\bmrb_' src/core/*; then
+            echo "::error::src/core/ must not use mruby: the binding in src/ does"
+            exit 1
+          fi
+          "$CC" --version | head -1
+          for f in src/core/*.c; do
+            "$CC" -std=c99 -Wall -Wextra -pedantic -Werror -Wconversion -Wshadow \
+              -c "$f" -o "$RUNNER_TEMP/$(basename "$f" .c).o"
+            echo "ok: $f"
+          done
+
+  mruby:
+    name: mruby ${{ matrix.mruby }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        mruby: ['3.4.0', '4.0.0']
+    env:
+      MRUBY_VERSION: ${{ matrix.mruby }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison ruby rake
+
+      - name: Build mruby ${{ matrix.mruby }} with this gem and hosttest/pty
+        run: |
+          ruby --version
+          git clone --quiet --depth 1 --branch "$MRUBY_VERSION" https://github.com/mruby/mruby.git "$RUNNER_TEMP/mruby"
+          cd "$RUNNER_TEMP/mruby"
+          MRUBY_CONFIG="$GITHUB_WORKSPACE/hosttest/build_config.rb" rake -j"$(getconf _NPROCESSORS_ONLN)"
+
+      - name: Test (hosttest/run_mruby.sh)
+        shell: bash
+        run: |
+          MRUBY="$RUNNER_TEMP/mruby/build/host/bin/mruby" hosttest/run_mruby.sh | tee "$RUNNER_TEMP/test.log"
+          echo "mruby $MRUBY_VERSION, $RUNNER_OS $RUNNER_ARCH: $(grep -E '^[0-9]+ tests, ' "$RUNNER_TEMP/test.log" | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(rate|gaps) ' "$RUNNER_TEMP/test.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+          [ "$(tail -n 1 "$RUNNER_TEMP/test.log")" = "ALL TESTS PASSED" ]
+          # Nothing of mruby_check may be left out. (parser_check skips its
+          # PicoRuby UART part on plain mruby, as it should.)
+          if sed -n '/^--- mruby_check/,$p' "$RUNNER_TEMP/test.log" | grep -q 'SKIP'; then
+            echo "::error::mruby_check skipped tests"
+            exit 1
+          fi
+
+  picoruby:
+    name: PicoRuby (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ruby rake libssl-dev
+
+      - name: Fetch PicoRuby and picoruby-dsp
+        run: |
+          git init --quiet "$RUNNER_TEMP/picoruby"
+          cd "$RUNNER_TEMP/picoruby"
+          git remote add origin https://github.com/picoruby/picoruby.git
+          git fetch --quiet --depth 1 origin "$PICORUBY_COMMIT"
+          git checkout --quiet FETCH_HEAD
+          git submodule update --quiet --init --depth 1 \
+            mrbgems/mruby-bin-mrbc mrbgems/mruby-compiler \
+            mrbgems/picoruby-mruby/lib/mruby mrbgems/picoruby-mrubyc/lib/mrubyc \
+            mrbgems/picoruby-machine/lib/estalloc mrbgems/picoruby-regexp_light/lib/regex_light \
+            mrbgems/picoruby-littlefs/lib/littlefs
+          git clone --quiet --depth 1 --branch "$PICORUBY_DSP_BRANCH" \
+            https://github.com/yujiteshima/picoruby-dsp.git "$RUNNER_TEMP/picoruby-dsp"
+          # The picotest runner finds a gem under mrbgems/ by its name.
+          ln -s "$GITHUB_WORKSPACE" mrbgems/picoruby-pono_tsd
+          echo "picoruby: $(git log -1 --format='%h %s')"
+          echo "picoruby-dsp: $(git -C "$RUNNER_TEMP/picoruby-dsp" log -1 --format='%h %s')"
+
+      - name: Build PicoRuby with this gem (hosttest/picoruby_build_config.rb)
+        run: |
+          cd "$RUNNER_TEMP/picoruby"
+          PICORUBY_DSP_DIR="$RUNNER_TEMP/picoruby-dsp" \
+            MRUBY_CONFIG="$GITHUB_WORKSPACE/hosttest/picoruby_build_config.rb" rake -j"$(nproc)"
+          # On PicoRuby the driver reads picoruby-uart's UART: src/ stays out.
+          if ls build/host-pono_tsd/mrbgems/picoruby-pono_tsd/src 2>/dev/null; then
+            echo "::error::src/ was compiled into PicoRuby"
+            exit 1
+          fi
+
+      - name: Test (hosttest/run.sh)
+        run: PICORUBY="$RUNNER_TEMP/picoruby/build/host-pono_tsd/bin/picoruby" hosttest/run.sh
+
+      - name: Test (test/, PicoRuby's picotest runner)
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/picoruby"
+          rake "test:gems:picoruby[picoruby-pono_tsd]" | tee "$RUNNER_TEMP/picotest.log"
+          echo "PicoRuby picotest: $(sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/picotest.log" | grep -E '^Total:' | tail -1)" >> "$GITHUB_STEP_SUMMARY"

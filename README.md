@@ -3,9 +3,13 @@
 A [PicoRuby](https://github.com/picoruby/picoruby) driver for the PONO TSD
 series of single-point dToF LiDAR modules — TSD10 (10 m / 50 Hz), TSD20
 (20 m / 200 Hz), TSD50 (50 m / 500 Hz). All three speak the same UART
-protocol; one driver covers the series.
+protocol; one driver covers the series. The same driver runs on plain
+mruby, on a serial device such as a USB adapter (see [Plain
+mruby](#plain-mruby)).
 
-Pure Ruby, `mrblib/` only — no C, no `ports/`. The sensor free-runs at a
+The driver is pure Ruby, `mrblib/` only, no `ports/`. The only C is the
+serial port that plain mruby lacks (`src/`), which PicoRuby builds leave
+out. The sensor free-runs at a
 fixed measuring rate and streams one 4-byte frame per measurement, so the
 constant-rate sampling that spectral analysis needs is the sensor's job.
 What is left for the driver is framing, checksums, resync, and turning
@@ -51,21 +55,97 @@ Bin 3 upward is signal.
 
 | Method | What it does |
 |---|---|
-| `TSD.open(unit:, txd_pin:, rxd_pin:, baudrate: 460800, rx_buffer_size: 1024)` | build on a fresh `UART` |
-| `TSD.new(uart:)` | bring your own UART (or anything with `#read`/`#write`) |
+| `TSD.open(unit:, txd_pin:, rxd_pin:, baudrate: 460800, rx_buffer_size: 1024)` | build on a fresh `UART` (PicoRuby) |
+| `TSD.open(path:, baudrate: 460800)` | build on a fresh `TSD::Serial`, stamping samples with `TSD.now` (plain mruby) |
+| `TSD.new(uart:, clock: nil, frequency: 200)` | bring your own UART (or anything with `#read`/`#write`), and a clock to stamp samples with (anything with `#now`, in seconds) |
 | `#read_distance(timeout_ms: 100, raw: false)` | one distance in mm; skips out-of-range unless `raw:` |
-| `#fill(buf, timeout_ms: 30_000)` | fill any `#size`/`#[]=` object with consecutive samples; returns substituted count |
+| `#fill(buf, timeout_ms: 30_000, times: nil)` | fill any `#size`/`#[]=` object with consecutive samples; returns substituted count. `times:` gets each sample's stamp |
+| `#last_time` | the stamp of the sample `read_distance` or `fill` returned last; nil without a clock |
+| `#frequency` | the rate the stamps take the sensor to run at: 200 (`frequency:`) until `set_frequency` |
 | `#start_ranging` / `#stop_ranging` | returns true on ack |
 | `#set_frequency(hz)` / `#frequency=` | 200/100/50/20/10/1 (TSD20; TSD50 is fixed at 500) |
 | `#serial_number` / `#software_version` | identity, handy as an is-it-alive check |
 | `#drain` | discard buffered frames, e.g. after a pause between windows |
 | `#parser` | the `TSD::Parser` underneath, with `out_of_range_count` / `dropped_bytes` |
+| `TSD.now` | CLOCK_MONOTONIC in seconds, a Float (plain mruby) |
+| `TSD::Serial.new(path, baudrate)` | the serial port: `#read(maxlen = 4096)` (never waits; nil when nothing came), `#write`, `#wait_readable(timeout_ms)`, `#close`, `#closed?` (plain mruby) |
 
 **Out-of-range readings**: past its range the sensor reports the sentinel
 `50000`, not an error. Left in a series it becomes a spike that drowns the
 spectrum, so `fill` repeats the last valid reading instead and returns how
 often it had to. Leading out-of-range frames (nothing to hold yet) are
 dropped, not invented.
+
+## Plain mruby
+
+On plain mruby (3.4.0 and 4.0.0, Linux and macOS) the gem brings its own
+serial port, `TSD::Serial`, and `TSD.open(path:)` reads the sensor through
+it. One example is a Raspberry Pi with the sensor on a USB serial adapter:
+
+```ruby
+# build_config.rb: conf.gembox 'default' and conf.gem '<this repository>'
+tsd = TSD.open(path: "/dev/ttyUSB0")    # 460800 8N1, raw: no stty first
+tsd.software_version                    #=> "2.3"
+
+buf   = Array.new(256, 0.0)
+times = Array.new(256, 0.0)
+tsd.fill(buf, times: times)             # times[i]: when buf[i] was read
+```
+
+The driver is the same file as on a board; only the link differs. The
+keywords given to `TSD.open` pick the link: `unit:`, `txd_pin:` and
+`rxd_pin:` for a board's `UART`, or `path:` for a serial device. The build
+decides what exists. `mrbgem.rake` compiles `src/` only outside PicoRuby,
+and there it also adds `mruby-sleep`: mruby's default gembox has no
+`sleep`, and without it the driver's waits would spin. Under PicoRuby
+nothing changes: no C is compiled, and `picoruby-uart` is the link as
+before.
+
+`TSD::Serial` is a thin binding (`src/serial.c`) over a core in plain C
+(`src/core/tsd_serial.c`). The core includes no mruby header and returns
+errors as values, so a Spinel binding can call it too. The port is raw
+8N1 with no flow control, so every byte of the binary frames arrives as it
+was sent. Reads never block. A pulled-out adapter raises
+`TSD::Serial::Error`, so it does not look like a quiet sensor. On Linux
+the user needs the `dialout` group to open `/dev/ttyUSB*`; the error says
+so.
+
+Why not mruby-serialport? The one on mgem-list (last changed in 2018) does
+not compile on mruby 4.0.0, which no longer has `mruby/ext/io.h`, and on
+3.4.0 it refuses 460800 baud. pbosetti/mruby-serialport (2015, GPL-2.0)
+builds on both, but it also stops at 230400 baud, cuts a read at the first
+0x00 byte, and drops 0x0D bytes (`IGNCR`). The TSD20 sends binary at
+460800 baud, so either gem would need the changes that make up this
+binding.
+
+To check a sensor, `example/device_check.rb` reads its version and serial
+number, then three seconds of samples, and prints the rate from the
+stamps:
+
+```sh
+mruby example/device_check.rb /dev/ttyUSB0    # last line: DEVICE CHECK OK
+```
+
+## Timestamps
+
+With a clock, every sample is stamped with the time it was read.
+`TSD.open(path:)` uses `TSD.now`: CLOCK_MONOTONIC in seconds, as a Float.
+V4L2 stamps camera frames with the same clock, and `GPU::Camera.now`
+(mruby-gpu-camera) reads it, so LiDAR samples and camera frames taken in
+one process share a time axis without either gem depending on the other.
+Any object with `#now` will do: `TSD.new(uart:, clock:)`.
+
+A read often finds several frames waiting. They left the sensor one period
+apart, so the newest gets the time of the read and each earlier one a
+period less. The period follows `set_frequency`; until then it is 200 Hz
+or what `frequency:` says. Stamps never go back: frames that piled up
+behind a late read are spread evenly after the previous newest stamp.
+
+A stamp is when the frame was read. That is later than the measurement by
+the frame's time on the wire (87 µs at 460800 baud), the USB adapter's
+latency and the driver's polling (up to 1 ms). Most of that is a constant
+offset. To line samples up with a camera to the millisecond, estimate the
+offset once, for example by cross-correlation, rather than trust it.
 
 ## Protocol, as verified against the manual
 
@@ -174,10 +254,14 @@ cd ../picoruby && rake "test:gems:picoruby[picoruby-pono_tsd]"
 ```
 
 `hosttest/` holds the full host suites, which need a POSIX build carrying
-this gem and picoruby-dsp:
+this gem and picoruby-dsp. `hosttest/picoruby_build_config.rb` is one,
+with picoruby-dsp next to this repository:
 
 ```sh
-PICORUBY=../picoruby/bin/picoruby hosttest/run.sh
+cd ../picoruby    # on macOS: LIBRARY_PATH=/opt/homebrew/lib CPATH=/opt/homebrew/include
+MRUBY_CONFIG=../picoruby-pono_tsd/hosttest/picoruby_build_config.rb rake
+cd ../picoruby-pono_tsd
+PICORUBY=../picoruby/build/host-pono_tsd/bin/picoruby hosttest/run.sh
 ```
 
 `run.sh` runs four suites: the parser check, and three pipeline checks —
@@ -191,13 +275,34 @@ fixture through UART → driver → `DSP` and requires the blade-pass peak to
 land within one bin of the truth; with the stock fixture that is 1150 rpm
 in, 1150.9 rpm out, through 3 out-of-range frames and 5 bytes of line noise.
 
+On plain mruby, `hosttest/run_mruby.sh` runs the parser check, then
+`example/device_check.rb` and `hosttest/mruby_check.rb` against the
+simulator's pty. `mruby_check.rb` tests `TSD::Serial` on pseudo-terminals
+(every byte value both ways, a hang-up, the errors), the stamps on a clock
+that moves only when told, the driver over a pty byte for byte, and the
+simulator in real time. `hosttest/pty` is a test-only gem that opens the
+far end of a pty.
+
+```sh
+cd <mruby>        # 3.4.0 or 4.0.0
+MRUBY_CONFIG=<this repository>/hosttest/build_config.rb rake
+MRUBY=<mruby>/build/host/bin/mruby <this repository>/hosttest/run_mruby.sh
+```
+
+The last line is `ALL TESTS PASSED`. CI (`.github/workflows/ci.yml`) runs
+this on mruby 3.4.0 and 4.0.0 on Linux (x86-64 and arm64) and macOS. It
+also builds PicoRuby with `hosttest/picoruby_build_config.rb` and runs
+`hosttest/run.sh` and the picotest suite, and compiles `src/core/` alone
+as strict C99.
+
 ## Portability
 
 The class body is plain Ruby and the UART is duck-typed, so the same file
 runs in three more places than a Pico:
 
-- **plain mruby** — the gem builds there (the picoruby-uart dependency is
-  declared only under PicoRuby); construct with any `#read`/`#write` object
+- **plain mruby** — `TSD.open(path:)` on the gem's own serial port (see
+  [Plain mruby](#plain-mruby)); the picoruby-uart dependency is declared
+  only under PicoRuby. Any `#read`/`#write` object works as well
 - **CRuby** — `example/host_cruby.rb` wraps an `IO` in those two methods.
   With the simulator's pty that is a no-hardware test bench; with a TTL-USB
   adapter it reads the real sensor. A Mac and the sensor are enough

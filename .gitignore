@@ -1,3 +1,5 @@
 *.o
 *.d
 build/
+# mruby writes one next to the build configuration it was given
+*.rb.lock
