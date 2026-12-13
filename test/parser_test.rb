@@ -72,4 +72,95 @@ class PonoTSDParserTest < Picotest::Test
       TSD.new(uart: nil).set_frequency(123)
     end
   end
+
+  # Stamps: each frame gets the time of the read that completed it, less one
+  # sensor period for each newer frame in the same read.
+  def test_stamps_frames_read_together
+    p = TSD::Parser.new
+    p.push("\x5C\x02\x11\xEC" * 3, 10.0, 0.005)
+    p.pop_distance
+    assert_in_delta 9.990, p.last_time, 1e-9
+    p.pop_distance
+    assert_in_delta 9.995, p.last_time, 1e-9
+    p.pop_distance
+    assert_in_delta 10.0, p.last_time, 1e-9
+  end
+
+  # Frames that piled up behind a late read would reach back past the
+  # previous read's newest frame; they are spread evenly after it instead.
+  def test_stamps_burst_after_late_read
+    p = TSD::Parser.new
+    p.push("\x5C\x02\x11\xEC", 10.0, 0.005)
+    p.push("\x5C\x02\x11\xEC" * 4, 10.002, 0.005)
+    p.pop_distance
+    p.pop_distance
+    assert_in_delta 10.0005, p.last_time, 1e-9
+    p.pop_distance
+    p.pop_distance
+    p.pop_distance
+    assert_in_delta 10.002, p.last_time, 1e-9
+  end
+
+  # A coarse clock can read the same twice; stamps then repeat, never go back.
+  def test_stamps_from_a_clock_that_did_not_move
+    p = TSD::Parser.new
+    p.push("\x5C\x02\x11\xEC", 10.0, 0.005)
+    p.push("\x5C\x02\x11\xEC" * 2, 10.0, 0.005)
+    p.pop_distance
+    p.pop_distance
+    assert_in_delta 10.0, p.last_time, 1e-9
+    p.pop_distance
+    assert_in_delta 10.0, p.last_time, 1e-9
+  end
+
+  def test_no_stamps_without_a_time
+    p = TSD::Parser.new
+    p.push("\x5C\x02\x11\xEC")
+    p.pop_distance
+    assert_nil p.last_time
+  end
+
+  class OneRead
+    def initialize(bytes)
+      @bytes = bytes
+    end
+
+    def read
+      b = @bytes
+      @bytes = nil
+      b
+    end
+
+    def write(data)
+      data.bytesize
+    end
+  end
+
+  class FixedClock
+    def now
+      20.0
+    end
+  end
+
+  def test_driver_stamps_with_a_clock
+    t = TSD.new(uart: OneRead.new("\x5C\x02\x11\xEC" + "\x5C\x50\xC3\xEC"), clock: FixedClock.new)
+    buf = [0.0, 0.0]
+    times = [0.0, 0.0]
+    assert_equal 1, t.fill(buf, timeout_ms: 0, times: times)
+    assert_in_delta 19.995, times[0], 1e-9
+    assert_in_delta 20.0, times[1], 1e-9
+    assert_in_delta 20.0, t.last_time, 1e-9
+  end
+
+  def test_fill_times_needs_a_clock
+    assert_raise(ArgumentError) do
+      TSD.new(uart: OneRead.new(nil)).fill([0.0], timeout_ms: 0, times: [0.0])
+    end
+  end
+
+  def test_open_needs_a_link
+    assert_raise(ArgumentError) do
+      TSD.open(baudrate: 460800)
+    end
+  end
 end

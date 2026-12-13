@@ -7,8 +7,9 @@
 # handful of dispatches per frame -- it is per-sample loops in the kilohertz
 # that have to leave Ruby, not this.
 #
-# Everything here is plain Ruby against the mruby VM; there is no ports/
-# directory and no C.
+# Everything here is plain Ruby, and runs where the link to the sensor is:
+# PicoRuby's UART on a board, TSD::Serial (src/, C) on plain mruby, or any
+# object with #read and #write.
 class TSD
   # The sensor reports this instead of a distance when the target is out of
   # range. Left in a series it would dwarf the real signal, so #fill
@@ -25,6 +26,11 @@ class TSD
     10 => 999,
     1 => 9999
   }
+
+  # The rate a TSD20 measures at from the factory. Until set_frequency says
+  # otherwise, the driver takes the sensor to run at this rate when it puts
+  # the samples of one read in time.
+  DEFAULT_FREQUENCY = 200
 
   CMD_BAUDRATE  = 0x06
   CMD_RANGING   = 0x0A
@@ -62,17 +68,25 @@ class TSD
     # wearing a header byte, and believing it would stall the scan.
     MAX_PAYLOAD = 16
 
-    attr_reader :out_of_range_count, :dropped_bytes
+    # last_time: the time of the distance pop_distance returned last, or nil
+    # when it came without one.
+    attr_reader :out_of_range_count, :dropped_bytes, :last_time
 
     def initialize
       @bytes = []
       @distances = []
+      @times = []        # one per distance, nil when pushed without a time
+      @newest_time = nil
+      @last_time = nil
       @responses = []
       @out_of_range_count = 0
       @dropped_bytes = 0
     end
 
-    def push(data)
+    # Feed bytes as they were read. With a time (in seconds, of any clock:
+    # when the read returned), each distance these bytes complete is stamped,
+    # in the way #stamp says. period: the sensor's, in seconds.
+    def push(data, time = nil, period = 0.0)
       return self unless data
       i = 0
       n = data.bytesize
@@ -80,12 +94,16 @@ class TSD
         @bytes << data.getbyte(i)
         i += 1
       end
+      first = @distances.size
       scan
+      stamp(@distances.size - first, time, period)
       self
     end
 
     # Oldest undelivered distance in mm (OUT_OF_RANGE included), or nil.
+    # Its time, if it has one, is then #last_time.
     def pop_distance
+      @last_time = @times.shift
       @distances.shift
     end
 
@@ -148,19 +166,88 @@ class TSD
       @bytes.shift
       @dropped_bytes += 1
     end
+
+    # Stamp the `count` distances just parsed, which arrived in one read at
+    # `time`. A read that finds several waiting finds frames that left the
+    # sensor one period apart, so the newest gets `time` and each earlier one
+    # a period less. Stamps never go back: when more frames came than the
+    # time since the newest stamp can hold at that pace (a burst after a read
+    # that came late), they are spread evenly over that time instead, and a
+    # clock that has not moved since (a coarse one) repeats the newest stamp.
+    def stamp(count, time, period)
+      if time.nil?
+        k = 0
+        while k < count
+          @times << nil
+          k += 1
+        end
+        return
+      end
+      return if count <= 0
+      step = period
+      newest = @newest_time
+      if newest && time - (count - 1) * step <= newest
+        if time > newest
+          step = (time - newest) / count
+        else
+          time = newest
+          step = 0.0
+        end
+      end
+      k = 0
+      while k < count
+        @times << time - (count - 1 - k) * step
+        k += 1
+      end
+      @newest_time = time
+    end
   end
 
-  attr_reader :parser, :last_distance
+  # The clock of TSD.now, for clock:. TSD.now is CLOCK_MONOTONIC in seconds,
+  # the clock GPU::Camera stamps frames with, so samples and frames taken in
+  # one process line up without either gem knowing the other. It comes with
+  # TSD::Serial (src/serial.c on plain mruby); PicoRuby has neither.
+  class MonotonicClock
+    def now
+      TSD.now
+    end
+  end
+
+  # last_time: when the sample read_distance or fill returned last was read,
+  # on the clock's scale (seconds); nil without a clock.
+  # frequency: the rate the driver takes the sensor to measure at, in Hz.
+  attr_reader :parser, :last_distance, :last_time, :frequency
 
   # Bring your own UART (anything with #read and #write). TSD.open builds
   # one; this form is what tests use to feed the driver canned bytes.
-  def initialize(uart:)
+  #
+  # clock: anything with #now, in seconds. With one, every sample is stamped
+  # with the time it was read (see Parser#stamp for samples read together);
+  # #last_time and fill's times: give the stamps.
+  # frequency: what the sensor is already set to, if not DEFAULT_FREQUENCY.
+  # Only the stamps use it; set_frequency keeps it up to date.
+  def initialize(uart:, clock: nil, frequency: DEFAULT_FREQUENCY)
     @uart = uart
+    @clock = clock
     @parser = Parser.new
     @last_distance = nil
+    @last_time = nil
+    @frequency = frequency
+    @period = 1.0 / frequency
   end
 
-  def self.open(unit:, txd_pin:, rxd_pin:, baudrate: 460800, rx_buffer_size: 1024)
+  # The link comes from what is passed:
+  #   unit:, txd_pin:, rxd_pin:  a board's UART (PicoRuby, picoruby-uart)
+  #   path:                      a serial device, such as a USB adapter at
+  #                              /dev/ttyUSB0 (plain mruby, TSD::Serial), with
+  #                              samples stamped on the clock of TSD.now
+  def self.open(unit: nil, txd_pin: nil, rxd_pin: nil, path: nil, baudrate: 460800, rx_buffer_size: 1024)
+    if path
+      return new(uart: Serial.new(path, baudrate), clock: MonotonicClock.new)
+    end
+    if unit.nil? || txd_pin.nil? || rxd_pin.nil?
+      raise ArgumentError, "TSD.open needs unit:, txd_pin: and rxd_pin: (a board's UART), or path: (a serial device)"
+    end
     new(uart: UART.new(
       unit: unit,
       txd_pin: txd_pin,
@@ -170,23 +257,33 @@ class TSD
     ))
   end
 
-  # Move whatever the UART has buffered into the parser. Non-blocking.
+  # Move whatever the UART has buffered into the parser. Non-blocking. With
+  # a clock, the bytes are stamped with the time the read returned.
   def pump
-    @parser.push(@uart.read)
+    data = @uart.read
+    if data && @clock
+      @parser.push(data, @clock.now, @period)
+    else
+      @parser.push(data)
+    end
     self
   end
 
   # One distance in mm. Out-of-range frames are skipped unless raw: true.
-  # nil on timeout.
+  # nil on timeout. With a clock, #last_time is then when it was read.
   def read_distance(timeout_ms: 100, raw: false)
     t = timeout_ms
     while true
       pump
       while (d = @parser.pop_distance)
         if d == OUT_OF_RANGE
-          return d if raw
+          if raw
+            @last_time = @parser.last_time
+            return d
+          end
         else
           @last_distance = d
+          @last_time = @parser.last_time
           return d
         end
       end
@@ -201,7 +298,14 @@ class TSD
   # valid distance: the spectrum wants a continuous series, and a 50000
   # spike would drown it. Returns how many samples were substituted, or
   # nil on timeout. 256 samples at 10 Hz take 25.6 s, hence the default.
-  def fill(buf, timeout_ms: 30_000)
+  #
+  # times: a second indexable that gets each sample's time, in seconds on
+  # the clock's scale (a substituted sample has its own frame's time).
+  # Needs a clock.
+  def fill(buf, timeout_ms: 30_000, times: nil)
+    if times && @clock.nil?
+      raise ArgumentError, "fill(times:) needs a clock: TSD.new(uart:, clock:), or TSD.open(path:)"
+    end
     n = buf.size
     i = 0
     held = 0
@@ -227,6 +331,8 @@ class TSD
         @last_distance = d
       end
       buf[i] = d.to_f
+      @last_time = @parser.last_time
+      times[i] = @last_time if times
       i += 1
     end
     held
@@ -253,7 +359,12 @@ class TSD
     unless div
       raise ArgumentError, "unsupported frequency #{hz} (supported: #{FREQUENCY_DIVISORS.keys.join('/')})"
     end
-    !send_command(CMD_FREQUENCY, [div & 0xFF, (div >> 8) & 0xFF], timeout_ms: timeout_ms).nil?
+    ok = !send_command(CMD_FREQUENCY, [div & 0xFF, (div >> 8) & 0xFF], timeout_ms: timeout_ms).nil?
+    if ok
+      @frequency = hz
+      @period = 1.0 / hz
+    end
+    ok
   end
 
   def frequency=(hz)

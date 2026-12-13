@@ -7,6 +7,10 @@ class TSD
   CMD_SERIAL: Integer
   CMD_VERSION: Integer
   CMD_TO_IIC: Integer
+  DEFAULT_FREQUENCY: Integer
+
+  # CLOCK_MONOTONIC, in seconds (plain mruby: src/serial.c).
+  def self.now: () -> Float
 
   class Parser
     HEADER_DATA: Integer
@@ -15,18 +19,22 @@ class TSD
 
     @bytes: Array[Integer]
     @distances: Array[Integer]
+    @times: Array[Float?]
+    @newest_time: Float?
     @responses: Array[[Integer, Array[Integer]]]
 
     attr_reader out_of_range_count: Integer
     attr_reader dropped_bytes: Integer
+    attr_reader last_time: Float?
 
-    def push: (String? data) -> self
+    def push: (String? data, ?Float? time, ?Float period) -> self
     def pop_distance: () -> Integer?
     def pop_response: () -> [Integer, Array[Integer]]?
     def pending: () -> Integer
 
     private def scan: () -> void
     private def drop: () -> void
+    private def stamp: (Integer count, Float? time, Float period) -> void
   end
 
   interface _Uart
@@ -39,17 +47,45 @@ class TSD
     def []=: (Integer index, Float value) -> Float
   end
 
+  interface _Clock
+    # seconds
+    def now: () -> Float
+  end
+
+  class MonotonicClock
+    def now: () -> Float
+  end
+
+  # A POSIX serial port, raw 8N1 (plain mruby: src/serial.c over src/core/).
+  class Serial
+    class Error < StandardError
+    end
+
+    def initialize: (String path, Integer baudrate) -> void
+    def read: (?Integer maxlen) -> String?
+    def write: (String data) -> Integer
+    def wait_readable: (Integer timeout_ms) -> bool
+    def close: () -> nil
+    def closed?: () -> bool
+    def path: () -> String
+    def baudrate: () -> Integer
+  end
+
   @uart: _Uart
+  @clock: _Clock?
+  @period: Float
 
   attr_reader parser: Parser
   attr_reader last_distance: Integer?
+  attr_reader last_time: Float?
+  attr_reader frequency: Integer
 
-  def initialize: (uart: _Uart) -> void
-  def self.open: (unit: Symbol | String, txd_pin: Integer, rxd_pin: Integer,
+  def initialize: (uart: _Uart, ?clock: _Clock?, ?frequency: Integer) -> void
+  def self.open: (?unit: (Symbol | String)?, ?txd_pin: Integer?, ?rxd_pin: Integer?, ?path: String?,
                   ?baudrate: Integer, ?rx_buffer_size: Integer) -> TSD
   def pump: () -> self
   def read_distance: (?timeout_ms: Integer, ?raw: bool) -> Integer?
-  def fill: (_Samples buf, ?timeout_ms: Integer) -> Integer?
+  def fill: (_Samples buf, ?timeout_ms: Integer, ?times: _Samples?) -> Integer?
   def drain: () -> self
   def start_ranging: (?timeout_ms: Integer) -> bool
   def stop_ranging: (?timeout_ms: Integer) -> bool
