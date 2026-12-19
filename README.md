@@ -68,7 +68,7 @@ Bin 3 upward is signal.
 | `#drain` | discard buffered frames, e.g. after a pause between windows |
 | `#parser` | the `TSD::Parser` underneath, with `out_of_range_count` / `dropped_bytes` |
 | `TSD.now` | CLOCK_MONOTONIC in seconds, a Float (plain mruby) |
-| `TSD::Serial.new(path, baudrate)` | the serial port: `#read(maxlen = 4096)` (never waits; nil when nothing came), `#write`, `#wait_readable(timeout_ms)`, `#close`, `#closed?` (plain mruby) |
+| `TSD::Serial.new(path, baudrate)` | the serial port: `#read(maxlen = 4096)` (never waits; nil when nothing came), `#write`, `#wait_readable(timeout_ms)`, `#close`, `#closed?`, `#path`, `#baudrate` (plain mruby) |
 
 **Out-of-range readings**: past its range the sensor reports the sentinel
 `50000`, not an error. Left in a series it becomes a spike that drowns the
@@ -80,10 +80,28 @@ dropped, not invented.
 
 On plain mruby (3.4.0 and 4.0.0, Linux and macOS) the gem brings its own
 serial port, `TSD::Serial`, and `TSD.open(path:)` reads the sensor through
-it. One example is a Raspberry Pi with the sensor on a USB serial adapter:
+it. One example is a Raspberry Pi with the sensor on a USB serial adapter.
+
+Add the gem to your mruby `build_config.rb` and build:
 
 ```ruby
-# build_config.rb: conf.gembox 'default' and conf.gem '<this repository>'
+MRuby::Build.new do |conf|
+  conf.toolchain
+  conf.gembox 'default'
+  conf.gem github: 'yujiteshima/picoruby-pono_tsd', branch: 'main'
+  # or a local checkout: conf.gem '/path/to/picoruby-pono_tsd'
+end
+```
+
+```sh
+cd <mruby>    # 3.4.0 or 4.0.0
+MRUBY_CONFIG=/path/to/build_config.rb rake
+```
+
+(`branch: 'main'` is required for the GitHub form; this repository has no
+`master` branch.) Then open the device:
+
+```ruby
 tsd = TSD.open(path: "/dev/ttyUSB0")    # 460800 8N1, raw: no stty first
 tsd.software_version                    #=> "2.3"
 
@@ -123,7 +141,8 @@ number, then three seconds of samples, and prints the rate from the
 stamps:
 
 ```sh
-mruby example/device_check.rb /dev/ttyUSB0    # last line: DEVICE CHECK OK
+mruby example/device_check.rb /dev/ttyUSB0            # Linux; last line: DEVICE CHECK OK
+mruby example/device_check.rb /dev/cu.usbserial-1420  # macOS
 ```
 
 ## Timestamps
