@@ -1,6 +1,7 @@
 MRuby::Gem::Specification.new('picoruby-pono_tsd') do |spec|
   spec.license = 'MIT'
   spec.author  = 'Yuji Teshima'
+  spec.version = '0.2.0'
   spec.summary = 'PONO TSD series (TSD10/TSD20/TSD50) single-point ToF LiDAR'
 
   if build.respond_to?(:picoruby?)
